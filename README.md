@@ -1,11 +1,17 @@
 # gaeja — Predicting Pedestrian Flow
 
-MS2 feature pipeline for the **total counted pedestrians in the next whole clock hour** at
+MS3 training pipeline for the **total counted pedestrians in the next whole clock hour** at
 Lintheschergasse, Zürich (Hystreet location **670**). Pedestrians are not customers. A short-horizon
 signal may help immediate preparation, queue management or end-of-day promotions; it is not a
 credible standalone basis for advance staffing or inventory planning.
 
-## Status (5 November 2026)
+## Status
+
+MS3 adds chronological model selection, MLflow tracking and registration, and a daily GitHub Actions
+retraining workflow. Local training and registry reload are covered by tests; the new cloud workflow
+has not been run. See the real paired GTFS result below and [the MS3 summary](docs/ms3_summary.pdf).
+
+### Verified MS2 execution (5 November 2026)
 
 Implemented and locally exercised: public ingestion, historical backfill, versioned Parquet,
 availability-aware features, chronological baseline evaluation, forecast archiving, baseline live
@@ -19,7 +25,8 @@ The feature run restored previous state and uploaded an 8.4 MB `feature-store` a
 This verifies push-triggered execution; the hourly cron is configured, not yet independently observed. Docker image
 build and container CLI smoke test passed. The official 2026-11-04 GTFS ZIP was imported successfully;
 113 Zürich HB arrivals were verified for 2026-11-05 16:00–17:00 UTC. Automated catalog access still
-returns HTTP 403; no historical point-in-time GTFS backfill or ablation result is claimed. No cloud serving UI/model registry yet (MS3/MS4).
+returned HTTP 403. At that time there was no point-in-time GTFS training coverage. The cloud serving
+UI remains MS4 work.
 
 The proposal mentions an existing weather prototype. Its source was not provided and no prototype
 code existed in this repository. This implementation is new and does not claim to reuse it.
@@ -33,19 +40,18 @@ flowchart LR
   G[Dated GTFS snapshots with availability evidence] --> F
   C[Zurich calendar] --> F
   F --> S[Versioned Parquet feature store]
-  S --> T[Chronological evaluation / MS3 training]
-  T -. MS3 .-> R[Model registry]
+  S --> T[Chronological selection and evaluation]
+  T --> R[MLflow tracking and model registry]
   S --> I[Inference: current point-in-time features]
   G --> I
   W --> I
-  R -. MS3/MS4 .-> I
+  R -. MS4 .-> I
   I --> P[Archived next-hour prediction]
   H --> M[Matured-label MAE monitor]
   P --> M
 ```
 
-Dashed registry connections are future work. Current live inference explicitly uses the versioned
-`baseline-latest-v1`, not an unregistered fitted model. Shared feature definitions are in
+Registry-backed serving is MS4 work. Live inference still uses `baseline-latest-v1`. Shared feature definitions are in
 [src/gaeja/features.py](src/gaeja/features.py). No pipeline imports notebooks.
 
 ## Clone and run
@@ -145,8 +151,7 @@ Discovery records resource URLs/metadata and falls back to the official archive 
 current catalog returns HTTP 403. The accessible archive lists 93 snapshots for timetable 2024,
 115 for 2025 and 88 for 2026, plus older years back to 2016. A May 2026 ZIP downloaded and imported
 successfully. Its HTTP Last-Modified is 2026-05-05, but this proves server modification, not exact
-original public availability. Historical publication-vintage coverage therefore remains **unverified**
-and the actual historical GTFS training window is **empty**. Download evidence is retained beside
+original public availability. Historical publication-vintage coverage before the November imports therefore remains **unverified**. Download evidence is retained beside
 snapshot metadata; filename dates are never silently treated as publication timestamps.
 A failed discovery is not a successful backfill. The user-supplied official
 `gtfs_fp2026_20261104.zip` was imported and tested on 5 November. Its service validity is
@@ -165,8 +170,8 @@ is **NaN**, not zero. True covered hours with no arrivals are zero. Per-event ne
 GTFS-RT delays and occupancy are deferred. A simple aggregate is the initial core feature.
 
 Training without GTFS uses the longer count window. GTFS ablation uses only shared covered rows
-for both variants (minimum 168 training / 24 test hours); it cannot yet run on real data. No claimed
-GTFS benefit is inferred from synthetic tests. This is the primary remaining MS2 blocker.
+for both variants (minimum 168 training / 24 test hours). Forward coverage since the recorded
+November imports now supports a short real-data comparison, not a multi-year historical backfill.
 
 ### Calendar and feature semantics
 
@@ -178,7 +183,55 @@ only target lags/calendar. Missing clock hours stay missing; rolling windows req
 intervals and their availability before the decision. Features include lags 1/2/3/6/24/168, means
 3/6/24/168 ending at the latest eligible interval, latest count and age. Unavailable short lags stay NaN.
 
-## Evaluation and monitoring
+## MS3 training and registry
+
+After `ingest` and `backfill`, train interactively or reproduce a fixed comparison by specifying a
+versioned MS2 feature snapshot, split and cutoff:
+
+```powershell
+uv run --locked gaeja train
+uv run --locked gaeja train --features "data\versions\<snapshot>\features.parquet" `
+  --split 2026-11-26T00:00:00Z --as-of 2026-12-04T00:00:00Z
+```
+
+Without explicit dates, the split is seven days before the current UTC hour and `--as-of` is the
+run time. The seven days before the split are the validation window. The candidate fit uses only
+labels mature before the first validation decision; validation uses only labels mature before the
+first holdout decision. Select between fixed 7- and 15-leaf gradient-boosted models by validation
+MAE (ties favor 7), refit the winner on all eligible pre-split rows, then score it and both deployable
+baselines on identical matured holdout hours. The holdout does not select the model. The 10% MAE
+improvement threshold is reported, not used to promote the model to production. Actual historical
+count publication times and revision vintages remain unknown; the 24-hour delay is an assumption.
+
+### Measured result: static GTFS did not improve this holdout
+
+With the observed November GTFS imports, 463 shared training hours and 168 paired holdout hours
+(November 26–December 2 UTC) yielded MAE **206.31 without GTFS** versus **207.04 with GTFS**
+($+0.72$, worse). Both variants use the same rows and model settings; neither is registered. This
+short comparison does not rule out value from transit delays, occupancy, or other periods. The
+registered count/calendar model trained on 23,496 hours and scored **134.75 MAE** versus **204.95**
+weekly naive and **318.13** persistence on the 168 holdout hours. The motivating hypothesis was
+not supported on this window. Reproducing exact scores requires the original snapshot bytes;
+rebuilding from the provider may incorporate revisions and requires the original GTFS availability
+records. The training report records the input SHA-256 and realized row boundaries.
+
+[Daily training](.github/workflows/training.yml) runs at 04:20 UTC or by manual dispatch. It restores
+an MS2 feature artifact and the last MLflow registry, logs metrics/parameters and publishes a new
+`model-registry` artifact (30-day retention). The workflow uses a fixed absolute registry path so
+MLflow's file artifact URIs survive restoration on the next runner. Locally MLflow stores its SQLite
+DB, model files and reports under `data/training/`; don't move the directory without migrating the
+artifact URIs. To inspect local runs and the `candidate` registry alias:
+
+```powershell
+$env:MLFLOW_DISABLE_TELEMETRY = 'true'
+uv run --locked mlflow server --backend-store-uri sqlite:///data/training/mlflow.db --host 127.0.0.1
+```
+
+Open <http://127.0.0.1:5000>. `training/latest.json` names the run and immutable model version;
+`training/runs/<run_id>/` contains the report and holdout predictions. Load models only from a trusted
+registry. Inference consumers must preserve feature order and clip predictions below zero, as evaluation does.
+
+## MS2 evaluation and live monitoring
 
 Frozen split: **2026-10-01 00:00 UTC**, test through 2026-11-04 22:00 UTC (839 common labeled hours).
 Training labels must mature including the assumed publication delay before the split; no test labels
@@ -201,8 +254,8 @@ performance or GTFS benefit. Training uses 22,152 matured rows and ends before t
 The generated `data/evaluation.json` is authoritative. Results are also recorded in
 [docs/ms2_summary.pdf](docs/ms2_summary.pdf). Success means MAE ≤ 90% of the **better deployable**
 persistence/weekly baseline on identical rows. A lag1 oracle diagnostic is separately reported,
-explicitly unavailable before the next target interval starts. Static timetables may add no value:
-the paired GTFS/no-GTFS ablation is the intended MS3 headline result, including a null result.
+explicitly unavailable before the next target interval starts. See the MS3 comparison above for
+the subsequent paired GTFS result.
 
 Live baseline forecasts are immutable by target hour and carry model version and decision time.
 After labels arrive, `monitor` writes MAE/sample counts for predictions and both baselines plus a

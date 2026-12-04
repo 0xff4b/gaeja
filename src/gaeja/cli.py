@@ -32,6 +32,10 @@ def main() -> None:
     backfill.add_argument("--delay-minutes", type=int, default=1440)
     evaluation = commands.add_parser("evaluate")
     evaluation.add_argument("--split", required=True, help="Frozen chronological split, UTC")
+    training = commands.add_parser("train", help="Select, evaluate and register a model in MLflow")
+    training.add_argument("--features", type=Path, help="Defaults to the MS2 features.parquet")
+    training.add_argument("--split", help="UTC holdout start; defaults to 7 days before --as-of")
+    training.add_argument("--as-of", help="UTC label maturity cutoff; defaults to now")
     commands.add_parser("live", help="Archive next whole-hour features and baseline prediction")
     commands.add_parser("monitor")
     gtfs = commands.add_parser("gtfs-import")
@@ -86,6 +90,14 @@ def main() -> None:
         LOG.info("Wrote %s rows: %s", len(features), path)
     elif args.command == "evaluate":
         report = evaluate(read_parquet(root / "features.parquet"), args.split, root)
+        LOG.info("%s", json.dumps(report, default=str))
+    elif args.command == "train":
+        from gaeja.training import train
+
+        try:
+            report = train(root, split=args.split, as_of=args.as_of, features=args.features)
+        except (FileNotFoundError, ValueError) as exc:
+            parser.error(str(exc))
         LOG.info("%s", json.dumps(report, default=str))
     elif args.command == "live":
         now = utc()

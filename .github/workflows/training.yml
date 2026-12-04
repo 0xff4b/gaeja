@@ -1,0 +1,61 @@
+name: Daily model training
+on:
+  schedule:
+    - cron: "20 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: model-training
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.8"
+      - run: uv sync --locked --python 3.13
+      - name: Locate feature snapshot and previous registry
+        id: artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            for (const [key, name] of [['features', 'feature-store'], ['registry', 'model-registry']]) {
+              const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
+                ...repo, name, per_page: 100
+              });
+              const valid = artifacts.filter(a => !a.expired &&
+                a.workflow_run?.head_branch === context.payload.repository.default_branch);
+              valid.sort((a, b) => b.id - a.id);
+              if (valid.length) core.setOutput(key, valid[0].workflow_run.id);
+              else if (key === 'features') core.setFailed('No feature-store artifact. Run the feature pipeline first.');
+            }
+      - uses: actions/download-artifact@v4
+        with:
+          name: feature-store
+          path: data
+          run-id: ${{ steps.artifacts.outputs.features }}
+          github-token: ${{ github.token }}
+      # Local artifact URIs in SQLite must resolve to the same path on each runner.
+      - uses: actions/download-artifact@v4
+        if: steps.artifacts.outputs.registry != ''
+        with:
+          name: model-registry
+          path: /tmp/gaeja-ms3/training
+          run-id: ${{ steps.artifacts.outputs.registry }}
+          github-token: ${{ github.token }}
+      - name: Train, evaluate and register the validation winner
+        run: uv run --locked gaeja --data /tmp/gaeja-ms3 train --features data/features.parquet
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-registry
+          path: /tmp/gaeja-ms3/training/
+          if-no-files-found: error
+          retention-days: 30

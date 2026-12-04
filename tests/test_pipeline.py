@@ -10,6 +10,7 @@ from gaeja.features import build_features
 from gaeja.gtfs import active_services, aggregate, feed_arrivals, import_feed
 from gaeja.sources import normalize_counts
 from gaeja.storage import read_parquet, snapshot, write_parquet
+from gaeja.training import _evaluate, train
 
 
 def counts():
@@ -228,6 +229,78 @@ def test_paired_gtfs_ablation_uses_identical_covered_rows(tmp_path):
     assert result["gtfs_ablation"]["status"] == "complete"
     assert result["gtfs_ablation"]["test_rows"] == 200
     assert set(result["gtfs_ablation"]["mae"]) == {"with_gtfs", "without_gtfs"}
+
+
+def test_training_selection_never_reads_holdout_labels(tmp_path):
+    data = counts()
+    frame = build_features(data, pd.DatetimeIndex(data.timestamp), tmp_path)
+    split = data.timestamp.iloc[800]
+    as_of = split + pd.Timedelta(hours=72)
+    frame.loc[frame.target_time >= split, "gtfs_arrivals"] = 0
+    first, predictions, _ = _evaluate(frame, split, as_of)
+    frame.loc[frame.target_time >= split, "label"] += 5000
+    second, changed, _ = _evaluate(frame, split, as_of)
+
+    assert first["validation_mae_by_max_leaf_nodes"] == second["validation_mae_by_max_leaf_nodes"]
+    pd.testing.assert_series_equal(predictions.prediction, changed.prediction)
+    assert first["holdout_mae"] != second["holdout_mae"]
+    assert (
+        first["selection_fit"]["end"] + pd.Timedelta(hours=25, minutes=10)
+        <= first["validation_start"]
+    )
+    assert first["training"]["end"] + pd.Timedelta(hours=25) <= first["training_cutoff"]
+    assert predictions.target_time.min() == split
+    assert predictions.target_time.max() + pd.Timedelta(hours=25) == as_of
+    assert first["gtfs_ablation"] == {
+        "status": "insufficient point-in-time GTFS coverage",
+        "training_rows": 0,
+        "holdout_rows": 48,
+    }
+
+
+@pytest.mark.filterwarnings(
+    r"ignore:The opentelemetry\._logs module is deprecated:DeprecationWarning:fastapi\.telemetry\._api"
+)
+@pytest.mark.filterwarnings(
+    r"ignore:.*Any type hint is inferred as AnyType:UserWarning:mlflow\.types\.type_hints"
+)
+def test_training_registers_reloadable_validation_winner(tmp_path):
+    data = counts()
+    frame = build_features(data, pd.DatetimeIndex(data.timestamp), tmp_path)
+    frame["gtfs_arrivals"] = 0
+    frame.loc[frame.index % 5 == 0, "gtfs_arrivals"] = np.nan
+    path = snapshot(frame, tmp_path, {"mode": "test"})
+    result = train(
+        tmp_path, features=path, split=data.timestamp.iloc[800], as_of=data.timestamp.iloc[-1]
+    )
+
+    import mlflow
+    import mlflow.sklearn
+
+    client = mlflow.MlflowClient()
+    registered = client.get_model_version_by_alias(result["model_name"], "candidate")
+    assert str(registered.version) == str(result["model_version"])
+    assert registered.run_id == result["run_id"]
+    run = client.get_run(registered.run_id)
+    assert (
+        run.data.params["features_sha256"]
+        == json.loads(path.with_suffix(".json").read_text())["sha256"]
+    )
+    assert run.data.metrics["holdout_mae_model"] == result["holdout_mae"]["model"]
+    assert result["gtfs_ablation"]["status"] == "complete"
+    run_dir = tmp_path / "training" / "runs" / str(registered.run_id)
+    archived = read_parquet(run_dir / "holdout_predictions.parquet")
+    assert (
+        result["gtfs_ablation"]["holdout_rows"]
+        == frame.set_index("target_time").loc[archived.target_time, "gtfs_arrivals"].notna().sum()
+    )
+    loaded = mlflow.sklearn.load_model(f"models:/{result['model_name']}@candidate")
+    assert loaded.max_leaf_nodes == min(
+        result["validation_mae_by_max_leaf_nodes"],
+        key=result["validation_mae_by_max_leaf_nodes"].get,
+    )
+    rows = frame.set_index("target_time").loc[archived.target_time, result["feature_columns"]]
+    np.testing.assert_allclose(np.maximum(0, loaded.predict(rows)), archived.prediction)
 
 
 def test_revised_value_cannot_enter_earlier_live_decision(tmp_path):
